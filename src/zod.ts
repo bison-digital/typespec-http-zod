@@ -7,17 +7,21 @@ import {
 	getTypeName,
 	ignoreDiagnostics,
 	isGlobalNamespace,
+	ListenerFlow,
 	navigateTypesInNamespace,
+	resolveEncodedEnumMemberValue,
 	resolveEncodedName,
 	serializeValueAsJson,
 	isNeverType,
 	isTemplateDeclaration,
 	type Enum,
+	type EnumMember,
 	type Model,
 	type ModelProperty,
 	type Namespace,
 	type Program,
 	type Scalar,
+	type Tuple,
 	type Type,
 	type Union,
 } from "@typespec/compiler";
@@ -54,7 +58,11 @@ import {
 	readVisibilityOf,
 } from "./published.js";
 import { reportDiagnostic } from "./lib.js";
-import { publishesOpenApi30, publishesOpenApi30Only } from "./openapi-versions.js";
+import {
+	openApiVersionsOf,
+	publishesOpenApi30,
+	publishesOpenApi30Only,
+} from "./openapi-versions.js";
 
 /**
  * What a walk returns after reporting a refusal.
@@ -439,12 +447,14 @@ export function isTransformedBy(program: Program, type: Model | Union, at: Visib
  * canonical name, the body dropped that property while the document requires it.
  *
  * **Only where openapi3 reduces.** Its asset emitter asks for a reference context by what it emits:
- * a named model, a model expression, a template instance, a named union, a scalar or an enum. A list -
- * `T[]` or `model Tags is Tag[]` - and a union expression or instance have none, so they keep the
- * visibility they were reached at, and so does everything inside them. Reduced here as well, a
- * `model Tags is Tag[]` sent in a create body and returned was one declaration where the document
- * publishes `TagsCreate` and `Tags`, and a model expression inside a union expression in a create
- * body was judged at `Read`, where openapi3 reads its properties at `Create`.
+ * a named model, a model expression, a template instance, a named list model, a named union, a scalar
+ * or an enum. A list literal, `T[]`, and a union expression or instance have none, so they keep the
+ * visibility they were reached at, and so does everything inside them: a model expression inside a
+ * union expression in a create body, judged at `Read`, was read where openapi3 reads its properties
+ * at `Create`. A named list, `model Tags is Tag[]`, is reduced from openapi3 1.18, its
+ * `arrayDeclarationReferenceContext`: transformed only where its element is, with `Item`, so in a
+ * create body whose `Tag` nothing reshapes it is the canonical `Tags`, and declared at the request's
+ * visibility it was a `TagsCreate` the document does not publish.
  */
 export function renderedVisibilityOf(
 	program: Program,
@@ -457,7 +467,7 @@ export function renderedVisibilityOf(
 		case "UnionVariant":
 			return renderedVisibilityOf(program, type.type, requested);
 		case "Model":
-			if (isArrayLiteral(program, type) || isNamedList(type)) return requested;
+			if (isArrayLiteral(program, type)) return requested;
 			return isTransformedBy(program, type, requested) ? requested : Visibility.Read;
 		case "Union":
 			if (type.name === undefined || type.templateMapper !== undefined) return requested;
@@ -522,13 +532,28 @@ export function isNamedList(type: Model): boolean {
 }
 
 /**
+ * **The visibility a list's elements are published at, the list reached at `at`.** A list literal's
+ * at `at` with `Item` - see {@link atItem}. A named list's at the visibility the list itself is
+ * reduced to, as openapi3's `arrayDeclarationReferenceContext` reduces it: `model Tags is Tag[]` in a
+ * PATCH body whose `Tag` is shaped no differently there is the canonical `Tags` of canonical `Tag`
+ * elements, and is published at the request's visibility, holding elements at it, only where `Tag`
+ * is transformed at that visibility with `Item`.
+ */
+export function elementVisibilityOf(program: Program, list: Model, at: Visibility): Visibility {
+	return isArrayLiteral(program, list)
+		? at | Visibility.Item
+		: renderedVisibilityOf(program, list, at);
+}
+
+/**
  * **An array literal's elements are rendered at `Item` visibility**, as openapi3's
  * `arrayLiteralReferenceContext` renders them: PATCH leaves a list's items required, and metadata on
  * an element is data, since no element carries a header. Read at the list's own visibility, a PATCH
  * made every item's properties optional, a `@header` on an element dropped out of the list the
  * document requires it in, and one such model in a request list and a response list was two shapes
  * under one name - `TaggedCreateItem` and `TaggedItem` in the document. A named list model is a
- * declaration, rendered at its own visibility.
+ * declaration, rendered where it is reduced to, its elements there too - see
+ * {@link elementVisibilityOf}.
  */
 export function atItem<T>(program: Program, list: Model, run: () => T): T {
 	return isArrayLiteral(program, list) ? withVisibility(visibility | Visibility.Item, run) : run();
@@ -546,10 +571,11 @@ export function isArrayLiteral(program: Program, list: Model): boolean {
 
 /**
  * **Whether the walk is rendering an operation's parameter or response header itself**, outside any
- * declaration it refers to. A tuple there is refused: openapi3 publishes `prefixItems` over the
- * values the parameter carries, and nothing here reads a parameter's text as positions. A model a
- * parameter refers to is a component the document shares with every other use, and a tuple in it is
- * validated as the document publishes it.
+ * declaration it refers to. A tuple there is refused: openapi3 publishes it over the values the
+ * parameter carries, as a list of exactly as many values as it has positions - each checked through
+ * `prefixItems` at 3.1 and later, none at 3.0, where it is `items: {}` - and nothing here reads a
+ * parameter's text as a list of positions. A model a parameter refers to is a component the document
+ * shares with every other use, and a tuple in it is validated as the document publishes it.
  */
 let parameterPosition = false;
 
@@ -567,11 +593,96 @@ export function inParameterPosition(): boolean {
 	return parameterPosition;
 }
 
+/**
+ * **Whether the walk is rendering a tuple's positions**, outside any declaration a position refers
+ * to. The OpenAPI 3.0 document publishes a tuple as `items: {}` beside its length, so nothing written
+ * in a position is in it, and a `null` there is no `unpublishable-null`: a position is rendered only
+ * where a later document checks it, and that document says `null`. A declaration a position refers to
+ * is a component the 3.0 document publishes all the same, and is judged as one.
+ */
+let tuplePosition = false;
+
+export function withTuplePosition<T>(inside: boolean, run: () => T): T {
+	const previous = tuplePosition;
+	tuplePosition = inside;
+	try {
+		return run();
+	} finally {
+		tuplePosition = previous;
+	}
+}
+
 /** Why a tuple parameter is refused, and what to write instead - both walks say the same. */
 export const TUPLE_PARAMETER = {
-	why: "a parameter typed as a tuple, which openapi3 publishes as `prefixItems` over the values it carries and this emitter does not read from the wire",
+	why: "a parameter typed as a tuple, which openapi3 publishes as exactly as many values as it has positions - each checked through `prefixItems` at OpenAPI 3.1 and later, none at 3.0 - over values that are text on the wire, which this emitter does not read as positions",
 	remedy: "Declare the parameter as a list of one element type, or carry the value in the body.",
 } as const;
+
+/**
+ * **Whether the walk is declaring the types no operation reaches**, which openapi3 publishes as
+ * components all the same - see `unreachedTypes`. Nothing a route validates is declared here: the
+ * routes are walked first, and every declaration they reach is made then. A type first declared in
+ * this walk is checked against no request, no response and no parameter.
+ */
+let unreachedDeclaration = false;
+
+export function withUnreachedDeclarations<T>(run: () => T): T {
+	const previous = unreachedDeclaration;
+	unreachedDeclaration = true;
+	try {
+		return run();
+	} finally {
+		unreachedDeclaration = previous;
+	}
+}
+
+/**
+ * **How openapi3 publishes a tuple of `n` positions, from 1.18: `minItems: n` and `maxItems: n` at
+ * every version**, beside `prefixItems` over the positions at 3.1 and later, and beside `items: {}`
+ * at 3.0, which has no `prefixItems`.
+ *
+ * - `positions`: exactly `n` values, each position checked - `z.tuple([...])` - as every document
+ *   checks them, or as the later one does where only a type no operation reaches holds the tuple.
+ * - `length`: every document accepts any `n` values, each unchecked - 3.0 alone, or an empty tuple,
+ *   which is `[]` at every version.
+ * - `ambiguous`: openapi3 publishes 3.0 and a later version, and the two disagree about a value of
+ *   the right length - see `ambiguous-tuple`.
+ *
+ * **A tuple only a type no operation reaches holds is read by its positions where the two documents
+ * disagree**, and not refused: no request, response or parameter is checked against it, so there is
+ * no value on the wire the two documents read apart. An OAuth2 flow model, whose `scopes` is a tuple
+ * and which openapi3 publishes as a component though no operation reaches it, stopped every service
+ * using `OAuth2Auth` and publishing 3.0 with a later version compiling. Read by its positions, its
+ * declaration accepts exactly what both documents accept: the later one's `n` values, each checked,
+ * which the 3.0 document's any `n` values hold.
+ */
+export function tupleReadingOf(
+	program: Program,
+	tuple: Tuple,
+): "positions" | "length" | "ambiguous" {
+	if (tuple.values.length === 0 || publishesOpenApi30Only(program)) return "length";
+	return publishesOpenApi30(program) && !unreachedDeclaration ? "ambiguous" : "positions";
+}
+
+/** Refuse a tuple the 3.0 and later documents read apart, once - see `ambiguous-tuple`. */
+export function refuseAmbiguousTuple(program: Program, tuple: Tuple): string {
+	const target = refusalTarget(tuple);
+	if (firstReportOf(program, "ambiguous-tuple", target)) {
+		reportDiagnostic(program, {
+			code: "ambiguous-tuple",
+			target,
+			format: {
+				type: getTypeName(tuple),
+				length: String(tuple.values.length),
+				later: openApiVersionsOf(program)
+					.filter((version) => !version.startsWith("3.0."))
+					.map((version) => `OpenAPI ${version}`)
+					.join(" and "),
+			},
+		});
+	}
+	return UNREPRESENTABLE;
+}
 
 /** The visibility the current walk is emitting for - the registry keys declarations on it. */
 export function currentVisibility(): Visibility {
@@ -607,11 +718,11 @@ function noteVocabulary(name: string, values: readonly string[]): void {
  * branches on - was absent from the generated vocabularies. Walking declarations removes the whole
  * class rather than the instance.
  */
-export function noteDeclaredVocabularies(enums: Iterable<Enum>): void {
+export function noteDeclaredVocabularies(program: Program, enums: Iterable<Enum>): void {
 	for (const target of enums) {
 		noteVocabulary(
 			target.name,
-			[...target.members.values()].map((member) => String(member.value ?? member.name)),
+			[...target.members.values()].map((member) => String(enumMemberValue(program, member))),
 		);
 	}
 }
@@ -1043,8 +1154,8 @@ function scalarSchemaOf(program: Program, scalar: Scalar): string {
  * a hand-written TypeScript tuple - and while it did, the members here described only the
  * *document*. It is gone, and the tuples are generated from the spec.
  */
-function enumToZod(_program: Program, target: Enum): string {
-	const values = [...target.members.values()].map((member) => member.value ?? member.name);
+function enumToZod(program: Program, target: Enum): string {
+	const values = [...target.members.values()].map((member) => enumMemberValue(program, member));
 	if (values.some((value) => typeof value !== "string")) {
 		return `z.union([${values.map((value) => `z.literal(${literal(value)})`).join(", ")}])`;
 	}
@@ -1123,7 +1234,7 @@ export function undeclaredVariantOf(
 		(candidate) => rawPropertyKey(program, candidate.property) === property,
 	);
 	if (entry === undefined) return "missing";
-	if (fixedValuesOf(entry.property.type) === undefined) return "open";
+	if (fixedValuesOf(program, entry.property.type) === undefined) return "open";
 	// A value a declaration above the variant refuses: no value is one.
 	return positionOf(program, variant, entry).never ? "refused" : undefined;
 }
@@ -1300,7 +1411,8 @@ export function envelopeNameOf(
  *   openapi3 itself, as `union-null`.
  */
 export function unpublishableNullWhy(program: Program, type: Type): string | undefined {
-	if (!publishesOpenApi30(program)) return undefined;
+	// Written in a tuple's position, it is in no 3.0 document - see `tuplePosition`.
+	if (!publishesOpenApi30(program) || tuplePosition) return undefined;
 	if (type.kind === "Intrinsic" && type.name === "null") {
 		return "a bare 'null' is published as '{ nullable: true }', which is any value";
 	}
@@ -1328,7 +1440,7 @@ function admitsNullAt30(program: Program, union: Union, seen: Set<Type>): boolea
 	const real = variants.filter((variant) => !isNull(variant));
 	const literal = (member: Type): boolean =>
 		member.kind === "EnumMember" ||
-		(member.kind !== "UnionVariant" && literalValueOf(member) !== undefined);
+		(member.kind !== "UnionVariant" && literalValueOf(program, member) !== undefined);
 	const members = real.filter((member) => !literal(member));
 	const groups = new Set(real.filter(literal).map((member) => member.kind)).size;
 	const wrapped =
@@ -1392,6 +1504,11 @@ function publishedAsReference(program: Program, type: Type): boolean {
  * `null`, and a sealed model's record - see `unpublishable-null` and `unpublishable-record`.
  * The walks refuse each as they reach it; this is what makes sure every one is named, the way a
  * property's `T | null` is peeled off before any union is rendered.
+ *
+ * **Not inside a tuple's positions**, which the 3.0 document publishes as `items: {}` beside the
+ * tuple's length: a union written there is in no 3.0 document, and refusing it refused a tuple the
+ * document publishes. A declaration a position names is still reached as the namespace's own, and
+ * one written in a position and also used elsewhere is reached there.
  */
 export function reportUnpublishable(program: Program, service: Namespace): void {
 	if (!publishesOpenApi30(program)) return;
@@ -1413,6 +1530,7 @@ export function reportUnpublishable(program: Program, service: Namespace): void 
 				const record = unpublishableRecordOf(program, model);
 				if (record !== undefined) refuseUnpublishableRecord(program, model, record);
 			},
+			tuple: () => ListenerFlow.NoRecursion,
 		},
 		{ skipSubNamespaces: isGlobalNamespace(program, service) },
 	);
@@ -1594,7 +1712,7 @@ function literalGroupsOf(types: readonly Type[], memberToZod: (type: Type) => st
 	const groups = new Map<string, (string | number | boolean)[]>();
 	const members: (string | { readonly group: string })[] = [];
 	for (const type of types) {
-		const value = type.kind === "EnumMember" ? undefined : literalValueOf(type);
+		const value = plainLiteralValueOf(type);
 		if (value === undefined) {
 			members.push(memberToZod(type));
 			continue;
@@ -2073,7 +2191,8 @@ type OverrideVerdict =
 
 /**
  * **Whether two lists' elements are published at visibilities their types differ at**: a list
- * literal's element at `Item`, a named list's at the list's own. Under a PATCH, `u: El[]` over
+ * literal's element at `Item`, a named list's where the list is reduced to - see
+ * {@link elementVisibilityOf}. Under a PATCH, `u: El[]` over
  * `u: Els` holds each element to `El` and to `ElUpdate`, and taken as narrowed by the element type
  * alone it was `El`, sealed against the `c` that `InnerUpdate` refuses.
  */
@@ -2087,7 +2206,7 @@ function elementsPublishedApart(
 	const elementOf = (list: Type, at: Visibility) => {
 		if (list.kind !== "Model" || effectiveIndexer(list)?.key.name !== "integer") return undefined;
 		const element = (effectiveIndexer(list) as { value: Type }).value;
-		return { element, at: isArrayLiteral(program, list) ? at | Visibility.Item : at };
+		return { element, at: elementVisibilityOf(program, list, at) };
 	};
 	const one = elementOf(own, ownAt);
 	const other = elementOf(ancestor, ancestorAt);
@@ -2127,7 +2246,7 @@ function overrideVerdictOf(
 	 * own keywords refuse are narrowed member by member - see `constrainedMembersOf` - and values its
 	 * TYPE refuses are merged out.
 	 */
-	const literals = literalValuesOfType(own.type);
+	const literals = literalValuesOfType(program, own.type);
 	if (literals !== undefined) {
 		const ancestorType =
 			ancestorEncoding.kind === "replaced" ? ancestorEncoding.scalar : ancestor.type;
@@ -2172,7 +2291,7 @@ function narrowsTo(program: Program, own: Type, ancestor: Type): readonly Keywor
 	// A union with an envelope is published as its wrappers, which no variant type is.
 	if (isEnveloped(program, own) || isEnveloped(program, ancestor)) return undefined;
 	// A literal narrows whatever admits its value, read statically.
-	const value = literalValueOf(own);
+	const value = literalValueOf(program, own);
 	if (value !== undefined) return admitsValue(program, ancestor, value) ? [] : undefined;
 	if (own.kind === "Union") {
 		const scalars: Keyworded[] = [];
@@ -2289,7 +2408,7 @@ function narrowsTo(program: Program, own: Type, ancestor: Type): readonly Keywor
  * tell - taken as so where either has no type to tell by.
  */
 function overlaps(program: Program, own: Type, member: Type): boolean {
-	const value = literalValueOf(member);
+	const value = literalValueOf(program, member);
 	if (value !== undefined) return admitsValue(program, own, value);
 	const ownTypes = jsonTypesOf(program, own);
 	const memberTypes = jsonTypesOf(program, member);
@@ -2395,11 +2514,14 @@ function hasNull(type: Type): boolean {
 }
 
 /** The fixed values of a type that is literals and nothing else, `null` aside; else `undefined`. */
-function literalValuesOfType(type: Type): readonly (string | number | boolean)[] | undefined {
+function literalValuesOfType(
+	program: Program,
+	type: Type,
+): readonly (string | number | boolean)[] | undefined {
 	const members = membersOf(type).filter(
 		(member) => !(member.kind === "Intrinsic" && member.name === "null"),
 	);
-	const values = members.map(literalValueOf);
+	const values = members.map((member) => literalValueOf(program, member));
 	return values.length > 0 && values.every((value) => value !== undefined)
 		? (values as (string | number | boolean)[])
 		: undefined;
@@ -2440,7 +2562,7 @@ function admitsValue(program: Program, type: Type, value: string | number | bool
 		case "Boolean":
 			return type.value === value;
 		case "EnumMember":
-			return (type.value ?? type.name) === value;
+			return enumMemberValue(program, type) === value;
 		case "Enum":
 			return membersOf(type).some((member) => admitsValue(program, member, value));
 		case "Union": {
@@ -2540,7 +2662,7 @@ interface Part {
 	/**
 	 * **The visibility its value is published at, where that is not the merge's own** - each
 	 * declaration's, as openapi3 publishes each: a list literal's element at `Item`, a named list's
-	 * at the list's own visibility, a record's value at the record's. Merged at one visibility, a
+	 * where the list is reduced to, a record's value at the record's. Merged at one visibility, a
 	 * PATCH made every element of a list literal optional beside a named list, and a record's values
 	 * optional where the document keeps them as declared.
 	 */
@@ -2902,10 +3024,11 @@ function mergeNonNull(program: Program, parts: readonly Part[]): Merged {
 	}
 	const members = parts.map((part) => part.members[0] as Member);
 	const fixed = members.find(
-		(member): member is Type => !isEnvelope(member) && literalValueOf(member) !== undefined,
+		(member): member is Type =>
+			!isEnvelope(member) && literalValueOf(program, member) !== undefined,
 	);
 	if (fixed !== undefined) {
-		const value = literalValueOf(fixed) as string | number | boolean;
+		const value = literalValueOf(program, fixed) as string | number | boolean;
 		const admitted = members.every(
 			(member) => !isEnvelope(member) && admitsValue(program, member, value),
 		);
@@ -2969,7 +3092,7 @@ function memberValue(
 	keywords: readonly Keyworded[],
 	at?: Visibility,
 ): Merged {
-	const value = literalValueOf(type);
+	const value = literalValueOf(program, type);
 	if (value === undefined)
 		return { kind: "type", type, keywords, ...(at === undefined ? {} : { at }) };
 	return keywords.every((source) => brokenConstraintOf(program, source, value) === undefined)
@@ -3029,7 +3152,7 @@ function mergeLists(program: Program, parts: readonly Part[]): Merged {
 				const at = parts[index]?.at ?? visibility;
 				return {
 					...partOfType(program, (effectiveIndexer(list) as { value: Type }).value, []),
-					at: isArrayLiteral(program, list) ? at | Visibility.Item : at,
+					at: elementVisibilityOf(program, list, at),
 				};
 			}),
 		);
@@ -3510,7 +3633,7 @@ export function dispatchedSubtypesOf(
 	if (discriminator === undefined) return [];
 	const held = new Set(discriminatedSubtypes(program, model));
 	const { variants } = ignoreDiagnostics(
-		getDiscriminatedUnionFromInheritance(model, discriminator),
+		getDiscriminatedUnionFromInheritance(program, model, discriminator),
 	);
 	return [...variants].filter(([, derived]) => held.has(derived));
 }
@@ -3520,7 +3643,7 @@ function mappedSubtypes(program: Program, model: Model): readonly Model[] {
 	const discriminator = getDiscriminator(program, model);
 	if (discriminator === undefined) return [];
 	const { variants } = ignoreDiagnostics(
-		getDiscriminatedUnionFromInheritance(model, discriminator),
+		getDiscriminatedUnionFromInheritance(program, model, discriminator),
 	);
 	return [...new Set(variants.values())].filter((derived) => includeDerivedModel(derived));
 }
@@ -3552,7 +3675,7 @@ export function invalidSubtypeOf(
 	const entry = publishedPropertiesOf(program, subtype).find(
 		({ property }) => rawPropertyKey(program, property) === propertyName,
 	);
-	const values = entry === undefined ? undefined : fixedValuesOf(entry.property.type);
+	const values = entry === undefined ? undefined : fixedValuesOf(program, entry.property.type);
 	/**
 	 * **Fixed, but not where openapi3 reads it**: `Cat { @visibility(Lifecycle.Read) kind: "cat" }`
 	 * first reached from a create body is published without its `kind`, which `Pet`'s `string` holds
@@ -3567,7 +3690,7 @@ export function invalidSubtypeOf(
 					.flatMap(({ property, overridden }) => [property, ...overridden])
 					.find(
 						(declaration) =>
-							fixedValuesOf(declaration.type) !== undefined &&
+							fixedValuesOf(program, declaration.type) !== undefined &&
 							!atPublication(program, declaration, () => isPayloadProperty(program, declaration)),
 					);
 	if (hidden !== undefined) {
@@ -3673,7 +3796,7 @@ function refusedValueOf(program: Program, type: Type, value: string): string | u
 		case "String":
 			return type.value === value ? undefined : `its value '${type.value}'`;
 		case "EnumMember":
-			return (type.value ?? type.name) === value ? undefined : `its value`;
+			return enumMemberValue(program, type) === value ? undefined : `its value`;
 		case "Enum":
 		case "Union": {
 			const reasons = membersOf(type).map((member) => refusedValueOf(program, member, value));
@@ -3719,19 +3842,21 @@ function publishedJsonTypeOf(program: Program, property: ModelProperty): JsonTyp
 }
 
 /** The fixed string values a discriminator's type allows, or `undefined` where it is open. */
-function fixedValuesOf(type: Type): readonly string[] | undefined {
+function fixedValuesOf(program: Program, type: Type): readonly string[] | undefined {
 	switch (type.kind) {
 		case "String":
 			return [type.value];
-		case "EnumMember":
-			return typeof type.value === "number" ? undefined : [type.value ?? type.name];
+		case "EnumMember": {
+			const value = enumMemberValue(program, type);
+			return typeof value === "number" ? undefined : [value];
+		}
 		case "UnionVariant":
-			return fixedValuesOf(type.type);
+			return fixedValuesOf(program, type.type);
 		case "Enum":
 		case "Union": {
 			const values: string[] = [];
 			for (const member of membersOf(type)) {
-				const fixed = fixedValuesOf(member);
+				const fixed = fixedValuesOf(program, member);
 				if (fixed === undefined) return undefined;
 				values.push(...fixed);
 			}
@@ -4091,9 +4216,11 @@ export function readsFromText(program: Program, type: Type): boolean {
 		case "Boolean":
 			return true;
 		case "EnumMember":
-			return typeof type.value === "number";
+			return typeof enumMemberValue(program, type) === "number";
 		case "Enum":
-			return [...type.members.values()].some((member) => typeof member.value === "number");
+			return [...type.members.values()].some(
+				(member) => typeof enumMemberValue(program, member) === "number",
+			);
 		case "UnionVariant":
 			return readsFromText(program, type.type);
 		// Any member that is not text: `int32 | boolean`, `int32 | "all"` - see `wireRead`.
@@ -4194,6 +4321,18 @@ export function rawPropertyKey(program: Program, property: ModelProperty): strin
  * operation's content type, as openapi3 does - and would need far more than a name to be correct.
  */
 const JSON_MEDIA_TYPE = "application/json";
+
+/**
+ * **An enum member's value as the document publishes it: its `application/json` `@encodedName`, else
+ * its declared value, else its name** - the compiler's `resolveEncodedEnumMemberValue`, which
+ * `@typespec/openapi3` calls with `application/json` for every enum it publishes, whatever media type
+ * carries it. `RETIRED: 2` with `@encodedName("application/json", "discontinued")` is
+ * `"discontinued"`, and an enum
+ * whose every integer member is encoded so is a string enum.
+ */
+export function enumMemberValue(program: Program, member: EnumMember): string | number {
+	return resolveEncodedEnumMemberValue(program, member, JSON_MEDIA_TYPE);
+}
 
 /**
  * The type a value takes **on the wire**, which `@encode` can make different from its declared one.
@@ -4577,8 +4716,7 @@ function alikeMembersOf(
 function withoutRepeatedLiterals<T extends Member>(members: readonly T[]): T[] {
 	const seen = new Set<string>();
 	return members.filter((member) => {
-		const value =
-			isEnvelope(member) || member.kind === "EnumMember" ? undefined : literalValueOf(member);
+		const value = isEnvelope(member) ? undefined : plainLiteralValueOf(member);
 		if (value === undefined) return true;
 		const key = `${typeof value}\u0000${String(value)}`;
 		if (seen.has(key)) return false;
@@ -4699,8 +4837,10 @@ function jsonTypesOf(program: Program, type: Type): ReadonlySet<JsonType> | unde
 			return new Set([numeric(type.value)]);
 		case "Boolean":
 			return new Set(["boolean"]);
-		case "EnumMember":
-			return new Set([typeof type.value === "number" ? numeric(type.value) : "string"]);
+		case "EnumMember": {
+			const value = enumMemberValue(program, type);
+			return new Set([typeof value === "number" ? numeric(value) : "string"]);
+		}
 		case "Enum":
 		case "Union": {
 			const types = new Set<JsonType>();
@@ -4837,7 +4977,7 @@ export function constrainedMembersOf(
 			 * kept `"red"`, matched by no other narrowed member, where the document finds it in two.
 			 */
 			.filter((member) => {
-				const value = literalValueOf(member);
+				const value = literalValueOf(program, member);
 				return (
 					value === undefined ||
 					sources.every(
@@ -4954,15 +5094,18 @@ function reportUnrepresentableOverride(
 	});
 }
 
-/** A literal member's value, or `undefined` where the member is not a literal. */
-function literalValueOf(type: Type): string | number | boolean | undefined {
+/** A literal member's value, an enum member's as published, or `undefined` where it is no literal. */
+function literalValueOf(program: Program, type: Type): string | number | boolean | undefined {
+	return type.kind === "EnumMember" ? enumMemberValue(program, type) : plainLiteralValueOf(type);
+}
+
+/** A string, numeric or boolean literal's value, or `undefined` where the member is not one. */
+function plainLiteralValueOf(type: Type): string | number | boolean | undefined {
 	switch (type.kind) {
 		case "String":
 		case "Number":
 		case "Boolean":
 			return type.value;
-		case "EnumMember":
-			return type.value ?? type.name;
 		default:
 			return undefined;
 	}
@@ -4983,7 +5126,7 @@ function constrainedMemberToZod(
 		return `z.union([${ANY_JSON.map(([schema, json]) => constrain(schema, json)).join(", ")}])`;
 	}
 	const schema = typeToZod(program, member);
-	if (literalValueOf(member) !== undefined) return schema;
+	if (literalValueOf(program, member) !== undefined) return schema;
 	const type =
 		member.kind === "Scalar"
 			? jsonTypeOfScalar(program, member)
@@ -5155,7 +5298,7 @@ export function keptMembersOf(
 ): readonly Type[] | undefined {
 	if (type.kind !== "Union" && type.kind !== "Enum") return undefined;
 	return membersOf(type).filter((member) => {
-		const value = literalValueOf(member);
+		const value = literalValueOf(program, member);
 		return (
 			value === undefined ||
 			keywords.every((source) => brokenConstraintOf(program, source, value) === undefined)
@@ -5983,7 +6126,7 @@ function jsonClashOf(
 	 * `kk` to, and `M14 { a?: string = "a" }` merged into `Record<Color.red>`, were emitted as
 	 * `z.literal("b").default("abcd")`, refused when sent back, and the module failed to typecheck.
 	 */
-	const fixed = literalValuesOfType(declared);
+	const fixed = literalValuesOfType(program, declared);
 	if (
 		fixed !== undefined &&
 		(typeof json === "string" || typeof json === "number" || typeof json === "boolean") &&
@@ -6410,7 +6553,7 @@ export function typeToZodBody(program: Program, type: Type): string {
 		case "Boolean":
 			return `z.literal(${String(type.value)})`;
 		case "EnumMember":
-			return `z.literal(${literal(type.value ?? type.name)})`;
+			return `z.literal(${literal(enumMemberValue(program, type))})`;
 		/**
 		 * **A named union VARIANT is a type you can refer to, and it is not the union.**
 		 *
@@ -6444,21 +6587,29 @@ export function typeToZodBody(program: Program, type: Type): string {
 			);
 		}
 		/**
-		 * **openapi3 publishes a tuple as `prefixItems`, with no `items` or `minItems` beside it**:
-		 * any length, each position checked where it is present, anything past the last. That is a
-		 * tuple whose every position is optional and whose rest is `unknown` - `z.tuple([...],
-		 * z.unknown())`, which `z.toJSONSchema` gives back as the same `prefixItems`. Refused as a
-		 * parameter - see `parameterPosition`. Refused outright, an OAuth2 flow model, whose `scopes`
-		 * is a tuple and which openapi3 publishes as a component, stopped a service compiling.
+		 * **A tuple is exactly as long as it has positions, as openapi3 publishes it** - see
+		 * {@link tupleReadingOf}: `z.tuple([...])` where the document checks each position, which
+		 * `z.toJSONSchema` gives back as `prefixItems` with `minItems` and `maxItems`, and a list of
+		 * that many `unknown` values where it checks none, `items: {}` beside the same two. Refused as a
+		 * parameter - see `parameterPosition` - and where the documents read it apart and a request or
+		 * response holds it - see `ambiguous-tuple`. Refused outright, an OAuth2 flow model, whose
+		 * `scopes` is a tuple and which openapi3 publishes as a component, stopped a service compiling.
 		 */
 		case "Tuple": {
 			if (parameterPosition)
 				return refuse(program, type, TUPLE_PARAMETER.why, TUPLE_PARAMETER.remedy);
-			const positions = type.values.map((value) => `${typeToZod(program, value)}.exactOptional()`);
-			// `z.tuple` takes at least one position; with none, `prefixItems: []` is any list.
-			return positions.length === 0
-				? "z.array(z.unknown())"
-				: `z.tuple([${positions.join(", ")}], z.unknown())`;
+			switch (tupleReadingOf(program, type)) {
+				case "ambiguous":
+					return refuseAmbiguousTuple(program, type);
+				case "length":
+					return `z.array(z.unknown()).length(${type.values.length})`;
+				case "positions": {
+					const positions = withTuplePosition(true, () =>
+						type.values.map((value) => typeToZod(program, value)),
+					);
+					return `z.tuple([${positions.join(", ")}])`;
+				}
+			}
 		}
 		default:
 			return refuse(

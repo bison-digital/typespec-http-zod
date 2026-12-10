@@ -34,6 +34,8 @@ jobs:
       # `--frozen-lockfile` on purpose. A CI run that resolves a different tree from the committed
       # one is testing something nobody has.
       - run: pnpm install --frozen-lockfile
+      # **No known advisory goes unanswered.** It fails on any advisory the lockfile resolves.
+      - run: pnpm audit
 
       - run: pnpm build
 

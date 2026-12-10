@@ -205,6 +205,7 @@ describe("the emitted validators answer as the OpenAPI 3.0 document does", () =>
 			"response/status-code-range: typespec-http-zod/unsupported-status-code-range",
 			"type/array: typespec-http-zod/unpublishable-null",
 			"type/property/additional-properties: typespec-http-zod/unpublishable-record",
+			"type/union/discriminated/extends: typespec-http-zod/undeclared-discriminator",
 			"type/union/discriminated: typespec-http-zod/undeclared-discriminator",
 		]);
 	});

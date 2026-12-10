@@ -1,7 +1,14 @@
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NodeHost, type Program, compile, listServices } from "@typespec/compiler";
+import {
+	type CompilerOptions,
+	NodeHost,
+	type Program,
+	compile,
+	listServices,
+	resolveCompilerOptions,
+} from "@typespec/compiler";
 import { getVersions } from "@typespec/versioning";
 import { CONTRACTS_BARREL_SPECIFIER, writeContractsBarrel } from "../support/contracts-barrel.js";
 
@@ -119,6 +126,9 @@ export function discoverScenarios(): readonly Scenario[] {
  * That is how a default came to be implemented as an optionality - the one thing it is defined not
  * to be - without any arm noticing.
  *
+ * `enumnames.tsp` is the same gap for `@encodedName` on an enum member: no corpus scenario carries
+ * one, and from openapi3 1.18 the document publishes the member under it.
+ *
  * These are written here, unlike the corpus, and that is a real weakness worth naming: a fixture
  * tests what its author already thought of. They are depth on top of independent breadth, never a
  * substitute for it, which is why the corpus floors are asserted separately.
@@ -128,6 +138,7 @@ export function depthSources(): readonly Scenario[] {
 	return [
 		{ name: "reference/constraints", mainFile: join(referenceDir, "constraints.tsp") },
 		{ name: "reference/defaults", mainFile: join(referenceDir, "defaults.tsp") },
+		{ name: "reference/enumnames", mainFile: join(referenceDir, "enumnames.tsp") },
 		{ name: "reference/service", mainFile: join(referenceDir, "service.tsp") },
 	];
 }
@@ -193,6 +204,34 @@ function ownerOfCrash(message: string): FailureOwner {
 }
 
 /**
+ * The compiler options a scenario's own `tspconfig.yaml` declares, or none.
+ *
+ * **A scenario is compiled as the project its author wrote, config included.** From
+ * `@typespec/http-specs@0.1.0-alpha.46`, `type/union/discriminated/extends` ships a `tspconfig.yaml`
+ * enabling the compiler's `union-extends` feature, and without it the compiler refuses the spec
+ * (`union-extends-disabled`) before either emitter runs. A project using the feature configures it
+ * the same way, so the config is read rather than the scenario excused.
+ *
+ * **Only the scenario's own file, never one found by walking up.** The compiler's lookup would
+ * otherwise climb out of the corpus and read whatever `tspconfig.yaml` the machine running the suite
+ * happens to have above it.
+ */
+async function projectOptionsOf(scenario: Scenario): Promise<CompilerOptions> {
+	const directory = dirname(scenario.mainFile);
+	if (!existsSync(join(directory, "tspconfig.yaml"))) return {};
+	const [options, diagnostics] = await resolveCompilerOptions(NodeHost, {
+		entrypoint: scenario.mainFile,
+		cwd: directory,
+	});
+	if (diagnostics.length > 0) {
+		throw new Error(
+			`${scenario.name}: tspconfig.yaml: ${diagnostics.map((each) => each.message).join("; ")}`,
+		);
+	}
+	return options;
+}
+
+/**
  * Compile one scenario with BOTH emitters, from one program.
  *
  * **One program, not two compiles.** The differential is only meaningful if both artefacts
@@ -239,9 +278,11 @@ export async function compileScenario(
 	 * wrong.
 	 */
 	rmSync(outputDir, { recursive: true, force: true });
+	const project = await projectOptionsOf(scenario);
 	let program;
 	try {
 		program = await compile(NodeHost, scenario.mainFile, {
+			...project,
 			outputDir,
 			// This emitter FIRST, deliberately - see `ownerOfCrash`.
 			emit: ["typespec-http-zod", "@typespec/openapi3"],

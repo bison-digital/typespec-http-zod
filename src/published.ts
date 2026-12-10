@@ -39,6 +39,7 @@ import {
 	isArrayLiteral,
 	isAssignable,
 	isNamedList,
+	tupleReadingOf,
 	isSpeakableInstance,
 	rawPropertyKey,
 	metadataInfoOf,
@@ -270,8 +271,8 @@ function usageOf(
  * cache.** openapi3 emits a schema once per type, reduced visibility and metadata context, from
  * whichever reference reaches it first, and every later reference shares that schema - a component
  * by `$ref`, a model expression or an inlined template instance written out again from the cache.
- * Measured on `@typespec/openapi3` 1.17.0 with `@typespec/asset-emitter` 0.79.3, the first reference
- * shows through:
+ * Measured on `@typespec/openapi3` 1.17.0 and 1.18.0 with `@typespec/asset-emitter` 0.79.3, the
+ * first reference shows through (`test/split` grades it against the document):
  *
  * A model with nothing to reshape at the request's visibility is reduced to `Read`, and its
  * `required` list is read there. But its properties are read by `modelProperties`, a step whose stack
@@ -289,8 +290,9 @@ function usageOf(
  * name as `resolveSharedRouteParameters` groups them, then its bodies - and every type no operation
  * reaches last, at `All`. Through each schema: its properties at the visibility the reference arrived
  * at, then its indexer, derived models, discriminator mapping and base at the reduced one. A list -
- * `T[]` adds `Item` - a named list and a union expression are not reduced. Of two components written
- * under one name - one in each metadata context - `components.schemas` keeps the later.
+ * `T[]` adds `Item`, and a union expression is not reduced; a named list is, from openapi3 1.18, and
+ * holds its elements where it is reduced to. Of two components written under one name - one in each
+ * metadata context - `components.schemas` keeps the later.
  */
 interface Claim {
 	/** The visibility the first reference arrived at, which the schema's properties are read at. */
@@ -390,7 +392,9 @@ function publicationOf(
 			 */
 			case "UnionVariant":
 				return emit(type.type, at, ignore, via);
+			// `tupleLiteral`: at 3.0 the positions are `items: {}`, and nothing they hold is reached.
 			case "Tuple":
+				if (tupleReadingOf(program, type) === "length") return;
 				for (const value of type.values) emit(value, at, ignore, via);
 				return;
 			case "Model":
@@ -399,8 +403,9 @@ function publicationOf(
 					return emit(type.indexer.value, at | Visibility.Item, ignore, via);
 				}
 				return emitting(type, at, ignore, via, (reduced) => {
+					// `arrayDeclarationReferenceContext`: the elements at the visibility the list is reduced to.
 					if (isNamedList(type) && type.indexer !== undefined) {
-						return emit(type.indexer.value, at, ignore, via);
+						return emit(type.indexer.value, reduced, ignore, via);
 					}
 					for (const property of type.properties.values()) {
 						if (isNeverType(property.type)) continue;
@@ -415,7 +420,7 @@ function publicationOf(
 					}
 					const discriminator = getDiscriminator(program, type);
 					if (discriminator !== undefined) {
-						const [dispatch] = getDiscriminatedUnionFromInheritance(type, discriminator);
+						const [dispatch] = getDiscriminatedUnionFromInheritance(program, type, discriminator);
 						for (const variant of dispatch.variants.values()) emit(variant, reduced, ignore, via);
 					}
 					if (type.baseModel !== undefined) emit(type.baseModel, reduced, ignore, via);
@@ -643,8 +648,9 @@ function sourceOf(property: ModelProperty): ModelProperty {
  * `at`: the visibility the reference it writes the schema from arrived at** - see
  * {@link publicationOf}. Where nothing reshapes the model there, the two are one schema - anything
  * else is `split-visibility` - but a type a property refers to is reached at the first, and a list
- * or a union instance is not reduced: `Mid { tags: Tags }` first sent in a create body and also
- * returned is published as `Mid`, its `tags` referring to `TagsCreate`. A component is read as
+ * literal or a union instance is not reduced: `MidR2 { m: MaybeR2<ItemR2> }` first sent in a create
+ * body and also returned is published as `MidR2`, its `m` referring to `MaybeR2Create`
+ * (`test/componentreferences/p-f4.tsp`). A component is read as
  * `components.schemas` keeps it, the later of two metadata contexts; a model written out where it
  * is used, as the context `ignore` writes it. Where no reference wrote it, at `at`.
  */

@@ -7,6 +7,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { beforeAll, describe, expect, it } from "vitest";
 import type { ZodType } from "zod";
 import { compileFixture, type CompiledFixture } from "../support/compile-fixture.js";
+import { componentsAt30 } from "../support/oas30.js";
 import { typecheckEmitted } from "../support/typecheck-emitted.js";
 
 /**
@@ -180,8 +181,7 @@ describe("every component the document publishes, declared under its name", () =
 		 * **The README's claim, held against every fixture.** A component no route names was left
 		 * undeclared: one a merge holds (`d-d1chain`'s `B` and `Sub`), a list or a union instance a
 		 * reduced model refers to at the visibility openapi3 reads its properties at (`p-f4`'s
-		 * `TagsR1Create` and `MaybeR2Create`, with a `MaybeR2` the document does not have declared
-		 * instead), an enum an encoded list holds (`e-enumlist`'s `Colors`). Scalars are validated
+		 * `MaybeR2Create`, with a `MaybeR2` the document does not have declared instead), an enum an encoded list holds (`e-enumlist`'s `Colors`). Scalars are validated
 		 * inline, as the README says; `p-f13`'s `OuterQ` is the body of a route whose path holds a
 		 * query string, which openapi3 leaves out and this emitter serves.
 		 */
@@ -209,16 +209,108 @@ describe("every component the document publishes, declared under its name", () =
 		}
 	});
 
+	/**
+	 * **A named list is reduced where it is referred to, as a model is.** openapi3 reads the reduced
+	 * `MidR1`'s properties at `Create`, the visibility its first reference arrived at, but `TagsR1`
+	 * holds a `TagR1` shaped no differently at `Create` with `Item`, so the list is the canonical
+	 * `TagsR1` there and no `TagsR1Create` is published. `TagsR3` holds a `TagR3` with a create-only
+	 * property: it is published at `Create` as `TagsR3Create`, of `TagR3Create` elements - the list's
+	 * own visibility, without `Item` - and `MidR3` with it.
+	 */
 	it("refers to a list a reduced model holds by the name openapi3 reads it under", () => {
-		const { outDir } = of("p-f4").compiled;
-		expect(readFileSync(join(outDir, "schemas.gen.ts"), "utf8")).toMatch(
-			/export const midR1Schema = z\.strictObject\(\{\s*tags: tagsR1CreateSchema,/,
-		);
-		expect(readFileSync(join(outDir, "requests.gen.ts"), "utf8")).toMatch(
-			/export interface MidR1 \{\s*tags: TagsR1Create;/,
-		);
+		for (const sealed of [true, false]) {
+			const fixture = of("p-f4", sealed);
+			expect(fixture.components).toEqual(
+				expect.arrayContaining(["TagsR1", "TagsR3", "TagsR3Create", "TagR3Create"]),
+			);
+			expect(fixture.components).not.toContain("TagsR1Create");
+			expect(fixture.components).not.toContain("TagR3CreateItem");
+			const schemas = readFileSync(join(fixture.compiled.outDir, "schemas.gen.ts"), "utf8");
+			const contracts = readFileSync(join(fixture.compiled.outDir, "requests.gen.ts"), "utf8");
+			expect(schemas).toMatch(/export const midR1Schema = z\.\w+\(\{\s*tags: tagsR1Schema,/);
+			expect(contracts).toMatch(/export interface MidR1 \{\s*tags: TagsR1;/);
+			expect(schemas).toMatch(
+				/export const midR3CreateSchema = z\.\w+\(\{\s*tags: tagsR3CreateSchema,/,
+			);
+			expect(schemas).toMatch(/export const tagsR3CreateSchema = z\.array\(tagR3CreateSchema\)/);
+		}
+		graded("p-f4", namedLists);
 	});
+
+	/**
+	 * **The same at 3.0, openapi3's default, and at 3.2**: the lists are reduced alike, and each
+	 * validator answers as that version's document. At 3.0 `MaybeR2<ItemR2>`, a reference beside
+	 * `null`, is refused as `unpublishable-null` - its own case, unrelated to the lists.
+	 */
+	it("refers to a list a reduced model holds by the same name at 3.0 and 3.2", async () => {
+		const ajv = new Ajv2020.default({ strict: false, validateFormats: false });
+		for (const [version, compiled, refused] of [
+			[
+				"3.0.0",
+				await compileFixture(here, "p-f4", { outName: "p-f4-30", openapiVersions: null }),
+				["error unpublishable-null"],
+			],
+			[
+				"3.2.0",
+				await compileFixture(here, "p-f4", { outName: "p-f4-32", openapiVersions: ["3.2.0"] }),
+				[],
+			],
+		] as const) {
+			expect(
+				compiled.program.diagnostics
+					.filter((d) => d.code.startsWith("typespec-http-zod/"))
+					.map((d) => `${d.severity} ${d.code.slice("typespec-http-zod/".length)}`),
+				version,
+			).toEqual(refused);
+			const [record] = await getOpenAPI3(compiled.program, {
+				"openapi-versions": [version],
+				"seal-object-schemas": true,
+			});
+			const document = JSON.parse(
+				JSON.stringify(record !== undefined && !record.versioned ? record.document : {}),
+			) as { openapi: string; components: { schemas: Record<string, unknown> } };
+			expect(document.openapi).toBe(version);
+			const components = Object.keys(document.components.schemas);
+			expect(components, version).toEqual(
+				expect.arrayContaining(["TagsR1", "TagsR3", "TagsR3Create", "TagR3Create"]),
+			);
+			expect(components, version).not.toContain("TagsR1Create");
+			const text = readFileSync(join(compiled.outDir, "schemas.gen.ts"), "utf8");
+			expect(text).toMatch(/export const midR1Schema = z\.\w+\(\{\s*tags: tagsR1Schema,/);
+			expect(text).toMatch(/export const tagsR3CreateSchema = z\.array\(tagR3CreateSchema\)/);
+			expect(text).not.toMatch(/tagsR1CreateSchema/);
+			const schemas = (await import(join(compiled.outDir, "schemas.gen.ts"))) as Record<
+				string,
+				ZodType
+			>;
+			for (const [component, values] of Object.entries(namedLists)) {
+				const resolved =
+					version === "3.0.0"
+						? componentsAt30(document, component.endsWith("Create") ? "request" : "response")
+						: document.components;
+				for (const value of values) {
+					expect(
+						schemas[`${lowerFirst(component)}Schema`]?.safeParse(value).success,
+						`${version} ${component} ${JSON.stringify(value)}`,
+					).toBe(
+						ajv.validate(
+							{ $ref: `#/components/schemas/${component}`, components: resolved },
+							value,
+						),
+					);
+				}
+			}
+		}
+	}, 300_000);
 });
+
+/** A named list reduced and one not, each graded against the document - see `p-f4`. */
+const namedLists: Record<string, readonly unknown[]> = {
+	MidR1: [{ tags: [{ name: "n" }] }, { tags: [{ name: "n", extra: 1 }] }, { tags: [{}] }],
+	TagsR1: [[{ name: "n" }], [{}], [{ name: "n", extra: 1 }]],
+	TagsR3Create: [[{ name: "n", note: "x" }], [{ note: "x" }], [{ name: "n", extra: 1 }]],
+	MidR3Create: [{ tags: [{ name: "n", note: "x" }] }, { tags: [{ name: 1 }] }],
+};
 
 describe("which reference openapi3 writes a component from, and its name", () => {
 	it("names a spread body's model by the model's usage, not its copy's", () => {

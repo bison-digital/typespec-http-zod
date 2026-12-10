@@ -135,6 +135,8 @@ import {
 	withRequestReading,
 	withMultipartBinary,
 	withParameterPosition,
+	withUnreachedDeclarations,
+	enumMemberValue,
 	UNREPRESENTABLE,
 	withVisibility,
 } from "./zod.js";
@@ -1772,10 +1774,12 @@ function formReadingsOfType(program: Program, type: Type): FormReadings {
 			case "Enum":
 				for (const member of each.members.values()) visit(member, list);
 				return;
-			case "EnumMember":
-				if (typeof each.value === "number") numeric |= spelled;
-				else literalText(each.value ?? each.name, itself);
+			case "EnumMember": {
+				const value = enumMemberValue(program, each);
+				if (typeof value === "number") numeric |= spelled;
+				else literalText(value, itself);
 				return;
+			}
 			case "Scalar":
 				if (readsFromText(program, each)) {
 					if (isBooleanScalar(each)) boolean |= spelled;
@@ -5241,6 +5245,7 @@ export async function emitHttpZod(context: EmitContext): Promise<readonly Emitte
 						// what the service DECLARES rather than from what the Zod walk happens to touch. An enum
 						// reachable only through an error body was silently absent otherwise.
 						noteDeclaredVocabularies(
+							context.program,
 							inDeclarationOrder(context.program, service.namespace.enums.values()),
 						);
 						/**
@@ -5285,11 +5290,13 @@ export async function emitHttpZod(context: EmitContext): Promise<readonly Emitte
 							collectRoutes(context.program, registry, service),
 						);
 						// And every type no operation reaches, as openapi3 publishes it - see `unreachedTypes`.
-						withVisibility(Visibility.All, () => {
-							for (const type of inDeclarationOrder(context.program, unreachedTypes())) {
-								registry.expressionFor(type);
-							}
-						});
+						withVisibility(Visibility.All, () =>
+							withUnreachedDeclarations(() => {
+								for (const type of inDeclarationOrder(context.program, unreachedTypes())) {
+									registry.expressionFor(type);
+								}
+							}),
+						);
 						// And every component openapi3 writes that no route names - see `publishedComponents`.
 						for (const { type, at, ignore, binary } of byDeclarationOf(
 							context.program,
@@ -5337,11 +5344,13 @@ export async function emitHttpZod(context: EmitContext): Promise<readonly Emitte
 						entries: collectRequestTypes(context.program, types, service),
 						responses: collectResponseTypes(context.program, types, service),
 					}));
-					withVisibility(Visibility.All, () => {
-						for (const type of inDeclarationOrder(context.program, unreachedTypes())) {
-							types.expressionFor(type);
-						}
-					});
+					withVisibility(Visibility.All, () =>
+						withUnreachedDeclarations(() => {
+							for (const type of inDeclarationOrder(context.program, unreachedTypes())) {
+								types.expressionFor(type);
+							}
+						}),
+					);
 					for (const { type, at, ignore, binary } of byDeclarationOf(
 						context.program,
 						publishedComponents(context.program),

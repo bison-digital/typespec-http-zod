@@ -77,6 +77,9 @@ interface ZodDef {
 	 */
 	readonly out?: { _zod?: { def?: ZodDef } };
 	readonly checks?: readonly { _zod?: { def?: Record<string, unknown> } }[];
+	/** `z.tuple` - its positions, and the schema of anything past the last, `null` where none is. */
+	readonly items?: readonly { _zod?: { optin?: unknown; def?: ZodDef } }[];
+	readonly rest?: unknown;
 	readonly entries?: Record<string, unknown>;
 	/** `z.discriminatedUnion` - the property it switches on, and the schemas it switches between. */
 	readonly discriminator?: string;
@@ -191,6 +194,22 @@ function unwrap(schema: unknown): {
  */
 function constraintsOf(def: ZodDef | undefined): Record<string, string | number> {
 	const out: Record<string, string | number> = {};
+	/**
+	 * **A tuple's length is its positions, and no check states it.** `z.tuple([a, b])` with no rest
+	 * refuses fewer values than its last position that may not be left out and more than it has
+	 * positions - Zod's own `getTupleOptStart` and `too_big` - which is `minItems` and `maxItems`.
+	 * Read off the checks alone, a tuple held to exactly two values read as one bounding nothing.
+	 */
+	if (
+		def?.type === "tuple" &&
+		def.items !== undefined &&
+		(def.rest === undefined || def.rest === null)
+	) {
+		let required = def.items.length;
+		while (required > 0 && def.items[required - 1]?._zod?.optin !== undefined) required--;
+		out.minItems = required;
+		out.maxItems = def.items.length;
+	}
 	const lengthKeyword = def?.type === "array" ? "Items" : "Length";
 	for (const check of def?.checks ?? []) {
 		const c = check._zod?.def;
@@ -200,6 +219,11 @@ function constraintsOf(def: ZodDef | undefined): Record<string, string | number>
 				break;
 			case "max_length":
 				out[`max${lengthKeyword}`] = c.maximum as number;
+				break;
+			// `.length(n)`: both bounds at once.
+			case "length_equals":
+				out[`min${lengthKeyword}`] = c.length as number;
+				out[`max${lengthKeyword}`] = c.length as number;
 				break;
 			case "greater_than":
 				out[c.inclusive === true ? "minimum" : "exclusiveMinimum"] = c.value as number;

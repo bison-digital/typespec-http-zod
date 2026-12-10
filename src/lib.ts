@@ -643,6 +643,22 @@ const diagnostics = {
 		},
 	},
 	/**
+	 * **A tuple, where openapi3 publishes OpenAPI 3.0 and a later version.** From `@typespec/openapi3`
+	 * 1.18 a tuple of `n` positions is `minItems: n`, `maxItems: n` at every version, beside
+	 * `prefixItems` over the positions at 3.1 and later and beside `items: {}` at 3.0, which has no
+	 * `prefixItems`: the 3.0 document accepts any `n` values and the later one checks each position.
+	 * One validator cannot agree with both. An empty tuple is `[]` in both, and is not refused; nor is
+	 * a tuple only a type no operation reaches holds, such as an OAuth2 flow model's `scopes`, which
+	 * no request or response is checked against - its declaration reads the positions, which accept
+	 * exactly what both documents accept.
+	 */
+	"ambiguous-tuple": {
+		severity: "error",
+		messages: {
+			default: paramMessage`'${"type"}' is a tuple, and '@typespec/openapi3' publishes OpenAPI 3.0, which states its length and no position, so any ${"length"} values are accepted, and ${"later"}, which checks each position: a validator agrees with only one. Set one version in 'openapi-versions', or declare the value as a model with a property per position.`,
+		},
+	},
+	/**
 	 * **An `@encode` whose published schema no value satisfies, or which states no type.**
 	 *
 	 * `@typespec/openapi3` keeps the declared type beside the encoded one, so `@encode("x", string)`

@@ -90,8 +90,10 @@ describe("every scenario's emitted output compiles", () => {
 
 	it("refuses no more scenarios than the baseline records", () => {
 		// A ceiling rather than silence: scenarios excluded because the emitter refused them are a real
-		// and small set, and the day it grows this says so.
-		expect(compiled.filter((result) => result.failure !== undefined).length).toBeLessThanOrEqual(4);
+		// and small set, and the day it grows this says so. Five: `type/union/discriminated/extends`,
+		// added to the corpus with `@typespec/http-specs` 0.1.0-alpha.46, is refused as its sibling
+		// `type/union/discriminated` is, for openapi3's microsoft/typespec#7141.
+		expect(compiled.filter((result) => result.failure !== undefined).length).toBeLessThanOrEqual(5);
 	});
 
 	it("compiles every scenario the baseline does not name", () => {

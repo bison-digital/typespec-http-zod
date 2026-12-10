@@ -133,9 +133,18 @@ options:
   declares, so `extends Record<string>` under `seal-object-schemas` is refused as
   `unpublishable-record`. Spread the record onto the model, `...Record<string>`, which is open at
   every version.
+- **A tuple states its length and no position at 3.0**, which has no `prefixItems`: openapi3
+  publishes `[int32, string]` as `items: {}` with `minItems: 2` and `maxItems: 2`, so any two values
+  are valid, and the contract type is `unknown[]`. At 3.1 each position is checked, and the contract
+  type is `[number, string]`. A `null` written in a position, `[Inner | null]`, is in no 3.0
+  document and is not refused as `unpublishable-null`; a model a position names is published, and is
+  judged as one.
 - **Publishing 3.0 and 3.1 at once** reads a request two ways, and a request holding a required
   read-only property is refused as `ambiguous-read-only`. Publish one, or send the request's own view,
-  `Create<Widget>`.
+  `Create<Widget>`. A tuple an operation reaches is read two ways at every position, and is refused
+  as `ambiguous-tuple`. One held only by a model no operation reaches, such as an OAuth2 flow
+  model's `scopes`, is checked against nothing on the wire, and is validated by its positions, which
+  accept exactly what both documents accept.
 
 ## Upgrading
 
@@ -184,7 +193,7 @@ of them accepted may now be refused, and the other way round. Regenerate, then c
   `split-visibility` for a model openapi3 first reaches from a
   request and publishes with a read-only property required and not declared, or left out. For the
   last, declare the request's own view as a model of its own - `model OuterCreate is
-Create<Ns.Outer>;`, or `CreateOrUpdate<...>` for a `PUT` - and send it as the `@body`, which
+  Create<Ns.Outer>;`, or `CreateOrUpdate<...>` for a `PUT` - and send it as the `@body`, which
   openapi3 publishes apart, through every model it reaches. Declared as a model, the view does not
   inherit `Outer`'s `@friendlyName`, and spelled from the global namespace, it resolves wherever it
   is written; the message names it so. `header-case-collision` refuses two headers whose names differ only in case, and

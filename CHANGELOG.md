@@ -8,6 +8,68 @@ published types; a patch will not. The **emitted output is part of the API** - a
 validator's shape, to a declared identifier, or to the `EmittedRoute` a wrapping emitter reads is a
 change a consumer feels, and is treated as such here rather than as an implementation detail.
 
+## [0.35.0] - 2026-12-10
+
+Breaking: TypeSpec 1.18 is required, and the emitted validators change where `@typespec/openapi3`
+1.18 publishes a schema differently from 1.17. They follow the 1.18 document, so they cannot agree
+with a 1.17 one.
+
+Upgrading: move `@typespec/compiler`, `@typespec/http`, `@typespec/openapi` and `@typespec/openapi3`
+to 1.18, any `@typespec/*` 0.x library you use to 0.88, and `zod` to 4.6.6 or later, then regenerate.
+Expect fewer declarations where a request sends a named list model, list lengths enforced where a
+model holds a tuple, and new names in an enum renamed with `@encodedName`. If you publish OpenAPI 3.0
+and a later version together and an operation reaches a tuple, the compile now fails with
+`ambiguous-tuple`. Keep one version in `openapi-versions`.
+
+### Changed, breaking
+
+- **TypeSpec 1.18 or later.** The `@typespec/compiler`, `@typespec/http` and `@typespec/openapi`
+  peers are `^1.18.0`, and the optional `@typespec/streams` and `@typespec/versioning` peers are
+  `^0.88.0`.
+- **`zod` 4.6.6 or later.** Earlier versions can exhaust memory validating an oversized value
+  against a constrained collection,
+  [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5), and the emitted
+  validators constrain collections wherever the spec does. This release's suite was run at 4.6.6,
+  the bottom of the range, and at 4.6.7, and passed at both.
+- **A tuple holds exactly as many values as it has positions.** From 1.18, openapi3 publishes a
+  tuple of `n` positions with `minItems: n` and `maxItems: n`. At 3.1 and later the positions are
+  `prefixItems`, so the validator is `z.tuple([...])` and the contract type `[A, B]`: a shorter
+  list, `[]` included, and a value past the last position are refused where they were accepted. At
+  3.0, openapi3's default, a tuple is `items: {}` beside the two bounds, since 3.0 has no
+  `prefixItems`. The validator then accepts any `n` values, `z.array(z.unknown()).length(n)`, and the
+  contract type is `unknown[]`. Before, each position was checked although the 3.0 document checks
+  none. A `null` written in a position, `[Point | null]`, is no longer refused as
+  `unpublishable-null`, since the 3.0 document does not publish it; a model a position names is
+  published, and still is. An empty tuple is `[]` at every version. A tuple parameter or header is
+  still refused.
+- **A named list model is reduced to `Read` the way a model is.** From 1.18, openapi3 publishes
+  `model Tags is Tag[]` at a request's visibility only where `Tag`, with `Item`, is shaped
+  differently there. Sent in a create body whose `Tag` the create does not reshape, `Tags` is the
+  canonical `Tags` and `tagsSchema`, where it was also `TagsCreate` and `tagsCreateSchema`. Where
+  the create does reshape `Tag`, the list is `TagsCreate`, of `TagCreate` elements, as before. The elements of a reduced list are read where the list is
+  reduced to, so a model such a list holds is no longer read at the request's visibility.
+  `split-visibility` no longer refuses one for that reason.
+- **An enum member renamed with `@encodedName("application/json", ...)` is validated as that
+  name.** From 1.18, openapi3 publishes each enum member as its `application/json` encoded name, else
+  its value, else its name, at every OpenAPI version and whatever media type carries it. The
+  validator, the contract type, the shared vocabulary, a default naming the member and a
+  discriminated base's dispatch now all use that name. `RETIRED: 2` renamed `"discontinued"` is the
+  string `"discontinued"`, and `2` is refused. An enum whose integer members are all renamed is a
+  string enum. A discriminated base whose discriminator is such an enum now dispatches to its
+  subtypes, where it was validated as its open base alone. A name declared for another media type is
+  not read, as openapi3 does not read it.
+
+### Added
+
+- **`ambiguous-tuple`, an error,** refuses a tuple where openapi3 publishes OpenAPI 3.0 and a later
+  version together and an operation reaches it: the 3.0 document accepts any `n` values and the later
+  one checks each position, so no validator agrees with both. Publish one version, or declare a model
+  with a property per position. An empty tuple is not refused, and neither is a tuple held only by a
+  model no operation reaches, such as an OAuth2 flow model's `scopes`, which openapi3 publishes as a
+  component and no request, response or parameter is checked against. Its validator checks each
+  position, and so accepts exactly what both documents accept. A service using `OAuth2Auth` with a
+  flow model compiles with both versions published.
+
 ## [0.34.1] - 2026-10-22
 
 A patch: no validator, type or emitted code changes.
@@ -163,13 +225,13 @@ itself cannot state, listed as limits under Documented.
   `null` of a nullable property the document allows. Now, as the document publishes them: `null` is
   kept where openapi3 applies the encoding beside it, `"a" | "b" | null` included, since it merges
   the two literals into one member; a union keeps only its members of the encoded type, so `Filter |
-string` encoded as a string is a string; an inline object such as `{ ...Filter }` is replaced, as
+  string` encoded as a string is a string; an inline object such as `{ ...Filter }` is replaced, as
   it is published inline; a scalar derived from an encoded scalar is encoded as its base is; a
   scalar with no standard base, which the document publishes as any value, is narrowed to the
   encoded type rather than refused; and a declared date-time scalar under `rfc7231`, alone or in a
   union, is validated as the HTTP-date it now is, not as the ISO date-time it no longer is. Whether
   `null` survives follows the members openapi3 publishes, not the variants written: `"a" | null |
-null` is three, so the encoded type refuses `null`; a named `MaybeTime | null` is a `$ref`, which
+  null` is three, so the encoded type refuses `null`; a named `MaybeTime | null` is a `$ref`, which
   it refuses too; and `Opt<"a">`, a union template instance with an argument that has no name, is
   written out inline, which keeps it. Graded by Ajv for 17 kinds of declared type, each in the body
   and as a query, header, path and cookie parameter.
@@ -179,7 +241,7 @@ null` is three, so the encoded type refuses `null`; a named `MaybeTime | null` i
   own scalar already encodes as an integer publishes a `$ref` and a `type` that contradict each
   other; an encoding to a scalar outside the standard library publishes no `type`. That includes two
   scalars whose `@encode` name each other, so `encode-cycle` is gone: it is the same refusal. `1 | 2
-| null` encoded as a string leaves the document accepting only `null`, and the message says so.
+  | null` encoded as a string leaves the document accepting only `null`, and the message says so.
 - **`unenforceable-encoded-constraint` replaces `unenforceable-encoded-bound`**, a warning for any
   constraint `@encode` moves onto a JSON type it does not apply to. openapi3 publishes each beside
   the encoded `type`, where JSON Schema ignores it, and the validator now drops it too: `@pattern` on
@@ -189,7 +251,7 @@ null` is three, so the encoded type refuses `null`; a named `MaybeTime | null` i
   `@minValue` under `unixTimestamp` is now enforced, as the document publishes it.
 - **`invalid-default`, a warning, reports a default that is no value the position accepts**, and
   drops only the fallback: one an encoding changes the type under - `@encode(string) count?: int32
-= 5` filled a number the contract type says is a string - one a constraint or a declaration above
+  = 5` filled a number the contract type says is a string - one a constraint or a declaration above
   rules out, a `null` a declaration above refuses, and an object setting a key the position does not
   declare or leaving out one it requires. Filled in, each handed the handler a value its own type
   refuses, and the module did not compile.
@@ -209,7 +271,7 @@ null` is three, so the encoded type refuses `null`; a named `MaybeTime | null` i
   create body is `Holder` and `holderSchema`, where it was `HolderCreate` and `holderCreateSchema`;
   one also returned is `Holder` and `HolderCreate`, as before. **A named list model is not reduced
   to `Read`**, as openapi3 emits it as an `arrayDeclaration`, which it does not reduce: `model Tags
-is Tag[]` sent in a create body and returned is `TagsCreate` and `Tags`, where it was one `Tags`.
+  is Tag[]` sent in a create body and returned is `TagsCreate` and `Tags`, where it was one `Tags`.
   A list literal and a union expression keep the visibility they are reached at too, so what they
   hold is judged where openapi3 publishes it.
 - **A type no operation reaches is declared, as openapi3 publishes it.** openapi3 publishes every
@@ -273,7 +335,7 @@ is Tag[]` sent in a create body and returned is `TagsCreate` and `Tags`, where i
   reference writes each schema, and refuses the ones written split, once per declaration, rather
   than validating a schema the document does not hold. A subtype a dispatch would hold, or a merge,
   leaves such a model out, as no value. Sending the request's own view, `@body body:
-Create<Outer>`, publishes the request apart and the shared components as declared; the message
+  Create<Outer>`, publishes the request apart and the shared components as declared; the message
   names it.
 - **`header-case-collision`, an error, refuses two header parameters whose names differ only in
   case**, `x-foo` and `X-Foo`: HTTP reads them as one header, and openapi3 publishes two parameters
@@ -305,7 +367,7 @@ Create<Outer>`, publishes the request apart and the shared components as declare
   with the encoding's delimiter whatever `explode` says, as the `style` openapi3 publishes joins it.
 - **Inside an explicit `@body`, a metadata property is data**, as `@typespec/http` ignores the
   annotation there and openapi3 publishes it, constraints and all: `HBase`'s `@header("x-code")
-@maxLength(3) code` under `@body body: HSub` is a body property of at most three characters, which
+  @maxLength(3) code` under `@body body: HSub` is a body property of at most three characters, which
   the validator dropped - a gap this emitter listed. One model used both inside an explicit body and
   outside one is two shapes under one name, and is refused as `duplicate-declaration`, as openapi3
   refuses it as `duplicate-type-name`.
@@ -484,7 +546,7 @@ Create<Outer>`, publishes the request apart and the shared components as declare
   says so.
 - **`invalid-default` holds each key a default sets to every declaration above it, at any depth, and
   a merged value to the whole merge.** `o?: KS = #{ k: "toolong" }` was filled in where `KS extends
-KB` and `KB` declares `@maxLength(3) k`, and so was `B2`'s `k = 7` into the branch of
+  KB` and `KB` declares `@maxLength(3) k`, and so was `B2`'s `k = 7` into the branch of
   `Root { u: B | A }` where `A`, a `Record<Small>`, refuses it: each handed the handler a value its
   own validator refuses.
 - **`invalid-default` reports a default its own keywords rule out**, the property's, a declaration's
@@ -562,7 +624,7 @@ KB` and `KB` declares `@maxLength(3) k`, and so was `B2`'s `k = 7` into the bran
   publishes for the part, `HttpPart<bytes | null>`, its text is still JSON: `x` is refused and `5` is
   the number 5.
 - **A spec's own type named like a standard one is read as the spec declares it**: `scalar uint8
-extends string` is a string, `scalar bytes extends int32` an integer, and `model File` sent as a
+  extends string` is a string, `scalar bytes extends int32` an integer, and `model File` sent as a
   part a JSON object, where each was taken for the standard type of its name. **A model named
   `Record`, `Promise`, `Readonly` or `Exclude` is declared under that name**, as openapi3 publishes it -
   `Create<T>`'s copy of a `Record<I>` included - and every emitted file names the library's own as
@@ -654,7 +716,7 @@ extends string` is a string, `scalar bytes extends int32` an integer, and `model
   were validated as JSON, every number refused as a string.
 - **A multipart part published as a list under a text media type is that many parts**, one per
   element, as the same part declared `HttpPart<T>[]` is: `HttpPart<{ contentType: "text/plain";
-body: int32[] }>` sent once refused `5`. A part that may be JSON is boxed only where its text is
+  body: int32[] }>` sent once refused `5`. A part that may be JSON is boxed only where its text is
   not the JSON list it accepts.
 - **An object default beside a typed indexer typechecks**: `r?: ObjIdx = #{ s: "x" }`, where
   `ObjIdx { s?: string; ...Record<int32> }`, is filled by parsing the literal, as Zod types
@@ -673,7 +735,7 @@ body: int32[] }>` sent once refused `5`. A part that may be JSON is boxed only w
   and the file did not load or typecheck. The rename is decided on the published name, suffix
   included: `WireReader`'s update view is `WireReaderUpdate`, where it was `WireReader_Update`.
 - **A model named `Array` is a list literal, as openapi3 reads it**: `@minItems(1) model Array is
-int32[]` publishes no `minItems`, and its validator no longer refuses `[]`.
+  int32[]` publishes no `minItems`, and its validator no longer refuses `[]`.
 - **A union that reaches itself through union members alone is refused as `unsupported-type`**,
   and its service emits nothing. `union string { int32, string }` in a namespace names itself, not
   the scalar, and openapi3 publishes `anyOf: [int32, { $ref: string }]`, which JSON Schema leaves
@@ -698,14 +760,14 @@ int32[]` publishes no `minItems`, and its validator no longer refuses `[]`.
   last - `DU7Y` from a PATCH, its `kind` and `value` optional - while the validator held the view
   first declared, requiring both. They are refused with the union, whose diagnostic says why.
 - **`split-visibility` judges every key a base's schema misreads, not its first.** `S extends B {
-@visibility(Lifecycle.Create) k: string }` under a `B` whose document `required` names `k` and
+  @visibility(Lifecycle.Create) k: string }` under a `B` whose document `required` names `k` and
   `bid` but whose properties declare neither declares `k` itself, and not `bid`; judged by `k` alone,
   `S`'s create views were validated as declared and accepted a `bid` their sealed `allOf` refuses.
   They are refused now, as `B` and `S` are.
 - **A multipart JSON part the document publishes as a list reads one text as the list's JSON or as
   its one element, however it is declared.** `HttpPart<int32[]>` and `HttpPart<{ @header
-contentType: "application/json"; @body body: int32 }>[]` are published alike, `{ type: array,
-items: int32 }` under `application/json`, and OAS 3.1 does not say whether such a part is sent
+  contentType: "application/json"; @body body: int32 }>[]` are published alike, `{ type: array,
+  items: int32 }` under `application/json`, and OAS 3.1 does not say whether such a part is sent
   once or once per element. The first refused `5` and `1` and `2` sent as two parts; the second
   refused `[1,2]`. Both now read `[1,2]` as the list, and `5`, or the two parts, as its elements. A
   repeated part that may be text or JSON reads `[1,2]` as the list too.
@@ -807,7 +869,7 @@ Upgrading: [what to check before you take this](docs/guides.md#to-0290).
   is the standard `utcDateTime` or `offsetDateTime`. A declared scalar, a list, and `T | null` (an
   `anyOf` at 3.1 and 3.2) stay RFC 3339, as the documents publish them.
 - **A scalar extending a constrained scalar is constrained by both.** `scalar ShortWord extends
-Word` with `@pattern` on `Word` validated as a bare `z.string()`, accepting every value the
+  Word` with `@pattern` on `Word` validated as a bare `z.string()`, accepting every value the
   document refuses: only the decorators of the scalar a property named were read. Each keyword is now
   read from the nearest scalar up the `extends` chain that declares it, which is how openapi3 builds
   the schema - a keyword the derived scalar declares replaces the base's rather than adding to it.
@@ -1254,7 +1316,7 @@ failure-arm headers turns three arms red.
 ### Fixed
 
 - **A request body that is not a MODEL is named rather than merged into the parameters.** `@body body:
-string` emitted a handler input of `Record<string, never>` and a call site of `{}`: the server
+  string` emitted a handler input of `Record<string, never>` and a call site of `{}`: the server
   validated the body and handed the handler nothing, from a compile that reported success. An enum or
   union body failed loudly instead (`TS2698`), which is what four conformance scenarios had been
   pinned on. A `bytes` body is unaffected: `rawBodyProperty` already names it.

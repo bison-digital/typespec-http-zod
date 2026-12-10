@@ -55,6 +55,7 @@ import {
 	withHeldDeclarations,
 	withSyntheticDeclarations,
 	withParameterPosition,
+	withTuplePosition,
 	withVisibility,
 } from "./zod.js";
 
@@ -1210,10 +1211,10 @@ export class SchemaRegistry {
 		if (isSplitByVisibility(this.#program, type, at, ignore, declared)) return UNREPRESENTABLE;
 		this.#depth += 1;
 		try {
-			// A declaration is a component every use shares, a parameter's included.
+			// A declaration is a component every use shares, a parameter's and a tuple position's included.
 			return declared === undefined
 				? this.#body(type, at)
-				: withParameterPosition(false, () => this.#body(type, at));
+				: withParameterPosition(false, () => withTuplePosition(false, () => this.#body(type, at)));
 		} finally {
 			this.#depth -= 1;
 		}

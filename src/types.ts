@@ -55,6 +55,9 @@ import {
 	scalarEncodingOf,
 	sealedBaseExtensionOf,
 	TUPLE_PARAMETER,
+	enumMemberValue,
+	refuseAmbiguousTuple,
+	tupleReadingOf,
 	undeclaredVariantOf,
 	unsatisfiableSubtype,
 	withDeclarationSite,
@@ -190,8 +193,8 @@ export function withTsSyntheticDeclarations<T>(
 	}
 }
 
-function enumToTs(target: Enum): string {
-	const values = [...target.members.values()].map((member) => member.value ?? member.name);
+function enumToTs(program: Program, target: Enum): string {
+	const values = [...target.members.values()].map((member) => enumMemberValue(program, member));
 	return values.map((value) => literal(value)).join(" | ");
 }
 
@@ -660,7 +663,7 @@ export function typeToTsBody(program: Program, type: Type): string {
 			return modelToTs(program, type);
 		}
 		case "Enum":
-			return enumToTs(type);
+			return enumToTs(program, type);
 		case "Union":
 			return unionToTs(program, type);
 		case "String":
@@ -670,7 +673,7 @@ export function typeToTsBody(program: Program, type: Type): string {
 		case "Boolean":
 			return String(type.value);
 		case "EnumMember":
-			return literal(type.value ?? type.name);
+			return literal(enumMemberValue(program, type));
 		// A named union variant is a referable type - `DogKind.Golden`. See the note in `zod.ts`.
 		case "UnionVariant":
 			return typeToTs(program, type.type);
@@ -691,13 +694,20 @@ export function typeToTsBody(program: Program, type: Type): string {
 				`intrinsic "${type.name}"`,
 				"This emitter has no rule for that intrinsic. Replace it with a declared scalar or model.",
 			);
-		// `z.input` of the schema walk's `z.tuple([...exactOptional], z.unknown())`.
+		// `z.input` of the schema walk's `z.tuple([...])`, or of its `z.array(z.unknown()).length(n)`.
 		case "Tuple": {
 			if (inParameterPosition()) {
 				return refuse(program, type, TUPLE_PARAMETER.why, TUPLE_PARAMETER.remedy);
 			}
-			const positions = type.values.map((value) => `(${typeToTs(program, value)})?`);
-			return `[${[...positions, "...unknown[]"].join(", ")}]`;
+			switch (tupleReadingOf(program, type)) {
+				case "ambiguous":
+					refuseAmbiguousTuple(program, type);
+					return UNREPRESENTABLE;
+				case "length":
+					return "unknown[]";
+				case "positions":
+					return `[${type.values.map((value) => typeToTs(program, value)).join(", ")}]`;
+			}
 		}
 		default:
 			return refuse(

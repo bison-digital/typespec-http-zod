@@ -169,7 +169,10 @@ model OuterQ {
 }
 @route("/q") @post op createQ(@body body: OuterQ): void;
 
-/** S: a named list is not reduced: `PairSCreate` and `PairS`, and its items read at `Create`. */
+/**
+ * S: a named list is reduced as a model is: its element is shaped no differently at `Create` with
+ * `Item`, so `PairS` is published once, at `Read`, its items read there. Published as declared.
+ */
 model InnerS {
   @visibility(Lifecycle.Read) id: string;
   name: string;
@@ -181,6 +184,19 @@ model OuterS {
 }
 @route("/s") @post op createS(@body body: OuterS): void;
 @route("/s") @get op readS(): PairS;
+
+/** T: a named list whose element a create reshapes is not reduced: `PairTCreate` and `PairT`. */
+model InnerT {
+  @visibility(Lifecycle.Create) secret?: string;
+  name: string;
+}
+model PairT is InnerT[];
+model OuterT {
+  @visibility(Lifecycle.Create) secret: string;
+  xs: PairT;
+}
+@route("/t") @post op createT(@body body: OuterT): void;
+@route("/t") @get op readT(): PairT;
 
 /** V: a model expression, in a component and in an operation's own body. Both refused. */
 model OuterV {

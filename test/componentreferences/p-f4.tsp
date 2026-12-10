@@ -37,3 +37,18 @@ model HolderR2 {
 }
 @route("/r2") @post op createR2(@body body: HolderR2): void;
 @route("/r2") @get op readR2(): MidR2;
+
+model TagR3 {
+  name: string;
+  @visibility(Lifecycle.Create) note?: string;
+}
+model TagsR3 is TagR3[];
+model MidR3 {
+  tags: TagsR3;
+}
+model HolderR3 {
+  @visibility(Lifecycle.Create) secret: string;
+  mid: MidR3;
+}
+@route("/r3") @post op createR3(@body body: HolderR3): void;
+@route("/r3") @get op readR3(): MidR3;

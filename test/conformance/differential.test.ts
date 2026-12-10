@@ -847,6 +847,23 @@ function normaliseJsonSchema(value: unknown, ctx: NormaliseContext): unknown {
 		const { items: _anything, ...rest } = source;
 		source = rest;
 	}
+	/**
+	 * **`items: false` past a tuple's last position is no rule where `maxItems` stops there.** Zod
+	 * writes a tuple with no rest as `prefixItems`, `items: false` and both bounds; openapi3 writes the
+	 * positions and both bounds. With `maxItems` at most the number of positions, nothing past the last
+	 * can be present for `items` to refuse, and the two are one schema.
+	 */
+	const positions = source["prefixItems"];
+	const bound = source["maxItems"];
+	if (
+		source["items"] === false &&
+		Array.isArray(positions) &&
+		typeof bound === "number" &&
+		bound <= positions.length
+	) {
+		const { items: _nothing, ...rest } = source;
+		source = rest;
+	}
 
 	/**
 	 * **A reference this emitter does not declare is compared INLINE, because that is what it emits.**

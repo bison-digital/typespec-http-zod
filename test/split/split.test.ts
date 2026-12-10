@@ -144,7 +144,6 @@ describe("a schema openapi3 publishes with its properties read at a request's vi
 			"InnerI",
 			"InnerJ",
 			"InnerN",
-			"InnerS",
 			// The model expression in `OuterV` and the one in `createV2`'s body, each written out split.
 			"inline",
 			"inline",
@@ -165,7 +164,6 @@ describe("a schema openapi3 publishes with its properties read at a request's vi
 			"InnerC",
 			"InnerI",
 			"InnerJ",
-			"InnerS",
 			"OuterV:inline",
 			"POST /v2:inline",
 		]);
@@ -296,16 +294,32 @@ describe("a component openapi3 writes twice, inside an explicit `@body` and outs
 
 describe("a component's name", () => {
 	/**
-	 * openapi3 emits a named list model as an `arrayDeclaration`, which it does not reduce to `Read`,
-	 * so `PairS` sent in a create body and returned is two components. Reduced here, it was one
-	 * declaration under the bare name where the document publishes `PairSCreate` beside `PairS`.
+	 * openapi3 reduces a named list model, an `arrayDeclaration`, as it reduces a model: to `Read`
+	 * unless its element is reshaped at the request's visibility with `Item`. `PairT`, whose element
+	 * a create reshapes, sent in a create body and returned, is two components, `PairTCreate` beside
+	 * `PairT`. `PairS`, whose element a create does not reshape, is one: declared at the create's
+	 * visibility as well, it was a `PairSCreate` the document does not publish.
 	 */
 	it("is the document's for a list model published at two visibilities", () => {
-		expect(Object.keys(split.document.components.schemas)).toEqual(
-			expect.arrayContaining(["PairS", "PairSCreate"]),
-		);
+		const names = Object.keys(split.document.components.schemas);
+		expect(names).toEqual(expect.arrayContaining(["PairT", "PairTCreate", "PairS"]));
+		expect(names).not.toContain("PairSCreate");
+		expect(split.schemas.pairTSchema).toBeDefined();
+		expect(split.schemas.pairTCreateSchema).toBeDefined();
 		expect(split.schemas.pairSSchema).toBeDefined();
-		expect(split.schemas.pairSCreateSchema).toBeDefined();
+		expect(split.schemas.pairSCreateSchema).toBeUndefined();
+		for (const [name, values] of Object.entries({
+			PairT: [[{ name: "n" }], [{ name: "n", secret: "s" }], [{}]],
+			PairTCreate: [[{ name: "n" }], [{ name: "n", secret: "s" }], [{}]],
+			PairS: [[{ id: "1", name: "n" }], [{ name: "n" }], [{ id: "1", name: "n", extra: 1 }]],
+		})) {
+			for (const value of values) {
+				expect(
+					split.schemas[`${lowerFirst(name)}Schema`]?.safeParse(value).success,
+					`${name} ${JSON.stringify(value)}`,
+				).toBe(split.byDocument(name, value));
+			}
+		}
 	});
 
 	/**
