@@ -69,7 +69,7 @@ rehearsal:
    by the release workflow's conclusion for the tagged commit, not by its colour. `npm view` answered
    the previous version for minutes after 0.29.0 and 0.30.0 were published; the registry lags the
    workflow by one to three minutes, and that is not a failure.
-6. **This publish is also the pipeline's canary.** It is what proves the token, OIDC and provenance
+6. **This publish is also the pipeline's canary.** It is what proves trusted publishing and provenance
    still work, on a version you were shipping anyway - which is why a `-rc` release usually buys
    nothing here beyond a version number that can never be reused.
 7. Only then bump `typespec-hono` and release it.
